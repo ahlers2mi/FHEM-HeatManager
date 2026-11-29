@@ -73,7 +73,7 @@
 # keine eigene Hardware.
 #
 # Autor:    ahlers2mi
-# Version:  v0.12.0
+# Version:  v0.13.0
 # Lizenz:   GPL v2 oder höher (wie FHEM)
 ##############################################################################
 
@@ -89,7 +89,7 @@ use JSON::PP ();
 # Von fhem.pl bereitgestellte Globals.
 use vars qw($init_done %defs %attr $readingFnAttributes);
 
-my $HM_VERSION = "0.12.0";
+my $HM_VERSION = "0.13.0";
 
 # Regeln, die nur echt schalten, wenn sie in hmLive stehen - unabhängig von
 # hmSimulate und hmSimOnly. Für Regeln, die bei bestehenden Installationen
@@ -125,6 +125,7 @@ my %HM_defaults = (
     hmValveHigh         => 60,                                  # ein Raum im Mittel darüber -> +1
     hmColdDelta         => 0.5,                                 # K unter Soll gilt als zu kalt
     hmColdMinutes       => 60,                                  # so lange zu kalt -> +1
+    hmWarmDelta         => 0,                                   # Raumsensor >= Soll + so viele K: offenes Ventil zählt nicht für hmValveHigh (99 = aus)
     hmColdValve         => 80,                                  # "zu kalt" zählt nur, wenn das Ventil mindestens so weit offen ist (0 = immer)
     hmRampIgnore        => 90,                                  # min nach Sollwertsprung nicht werten
     hmHandDelta         => 0.5,                                 # mehr als so viele K über Profil = von Hand gedreht, nicht werten (0 = aus)
@@ -229,7 +230,7 @@ sub HeatManager_Initialize {
         . "hmHeater hmFineReading hmModeReading "
         # --- curve ---
         . "hmFineMin hmFineMax hmCheckTime hmValveLow hmValveHigh "
-        . "hmColdDelta hmColdMinutes hmColdValve hmRampIgnore hmHandDelta hmMinSamplesPct "
+        . "hmColdDelta hmColdMinutes hmColdValve hmWarmDelta hmRampIgnore hmHandDelta hmMinSamplesPct "
         # --- standby ---
         . "hmStandbyLow hmStandbyHigh hmStandbyMinTime hmStandbyModeOn hmStandbyModeOff "
         # --- ofen ---
@@ -375,7 +376,7 @@ sub HeatManager_Attr {
     if ($cmd eq "set" && $attr =~ /^hm(SunWindow|ClimaTimes)$/) {
         return "$attr: HH:MM-HH:MM erwartet" if ($val !~ /^\d\d:\d\d-\d\d:\d\d(,\d\d:\d\d-\d\d:\d\d)*$/);
     }
-    if ($cmd eq "set" && $attr =~ /^hm(FineMin|FineMax|SampleInterval|ValveLow|ValveHigh|ColdDelta|ColdMinutes|ColdValve|RampIgnore|MinSamplesPct|StandbyLow|StandbyHigh|StandbyMinTime|OvenBurn|OvenStore|OvenTemp|ClimaValve|ClimaValveMinutes|ClimaSetTemp|ClimaSoc|ClimaMinOutdoor|ClimaMinRun|ClimaMinOff|ClimaMaxStarts|OutageGridMin|OutageIndexBelow|SunPV|SunMinTemp|SunStep|SeasonOn|SeasonOff|SeasonDays)$/) {
+    if ($cmd eq "set" && $attr =~ /^hm(FineMin|FineMax|SampleInterval|ValveLow|ValveHigh|ColdDelta|ColdMinutes|ColdValve|WarmDelta|RampIgnore|MinSamplesPct|StandbyLow|StandbyHigh|StandbyMinTime|OvenBurn|OvenStore|OvenTemp|ClimaValve|ClimaValveMinutes|ClimaSetTemp|ClimaSoc|ClimaMinOutdoor|ClimaMinRun|ClimaMinOff|ClimaMaxStarts|OutageGridMin|OutageIndexBelow|SunPV|SunMinTemp|SunStep|SeasonOn|SeasonOff|SeasonDays)$/) {
         return "$attr: Zahl erwartet" if ($val !~ /^-?\d+(\.\d+)?$/);
     }
     if ($attr eq "hmCheckTime" && $init_done && $hash) {
@@ -615,7 +616,8 @@ sub HeatManager_SampleRun {
     my $ramp = HeatManager_A($name, "hmRampIgnore") * 60;
     my $cd   = HeatManager_A($name, "hmColdDelta");
     my $cv   = HeatManager_A($name, "hmColdValve");
-    my (%valve, %cold, %ramp, %excl);
+    my $wd   = HeatManager_A($name, "hmWarmDelta");
+    my (%valve, %cold, %warm, %ramp, %excl);
     my ($sum, $n) = (0, 0);
 
     # 1. Ofen und Klima schließen Ventile künstlich -> Räume nicht für die Kurve werten
@@ -665,6 +667,11 @@ sub HeatManager_SampleRun {
             my $temp = ReadingsVal($smap->{$t}[0], $smap->{$t}[1], undef);
             $cold{$t} = ($temp < $des - $cd && $v >= $cv) ? 1 : 0
                 if (defined($temp) && $temp =~ /^-?[\d.]+$/);
+            # Raum laut Raumsensor schon auf/über Soll (hmWarmDelta, v0.13.0): das Ventil
+            # steht dann nur offen, weil der Fühler am Heizkörper kühler misst (z. B. Stunden
+            # nach dem Ofen) - kein Wärmebedarf, zählt nicht für hmValveHigh.
+            $warm{$t} = 1
+                if (defined($temp) && $temp =~ /^-?[\d.]+$/ && $temp >= $des + $wd);
         }
     }
     # Mittel über ALLE Thermostate (auch ausgeblendete) - Grundlage für Standby
@@ -675,6 +682,7 @@ sub HeatManager_SampleRun {
     my $flow = HeatManager_FlowVal($name);
 
     my $smp = { t => $now, valve => \%valve, cold => \%cold };
+    $smp->{warm} = \%warm if (%warm);
     $smp->{flow} = $flow + 0 if (defined($flow));
     push @{$hash->{helper}{samples}}, $smp;
     @{$hash->{helper}{samples}} = grep { $now - $_->{t} < 26 * 3600 } @{$hash->{helper}{samples}};
@@ -1140,19 +1148,24 @@ sub HeatManager_Evaluate {
     my $expected = 24 * 3600 / ($iv < 60 ? 60 : $iv);
 
     # Summen je Raum: Ventil und Minuten "zu kalt"
-    my (%vsum, %vn, %cmin);
+    my (%vsum, %vn, %cmin, %hsum);
     foreach my $smp (@s) {
-        foreach my $t (keys %{$smp->{valve}}) { $vsum{$t} += $smp->{valve}{$t}; $vn{$t}++; }
+        foreach my $t (keys %{$smp->{valve}}) {
+            $vsum{$t} += $smp->{valve}{$t}; $vn{$t}++;
+            # für hmValveHigh: Zeiten, in denen der Raum laut Raumsensor warm genug war, zählen als 0 (v0.13.0)
+            $hsum{$t} += ($smp->{warm} && $smp->{warm}{$t}) ? 0 : $smp->{valve}{$t};
+        }
         foreach my $t (keys %{$smp->{cold}})  { $cmin{$t} += $smp->{cold}{$t} * $iv / 60; }
     }
     # Mittel je Raum, dann über alle Räume; dazu Raum mit höchstem Ventil
     # und Raum, der am längsten zu kalt war
     my %vavg = map { $_ => $vsum{$_} / $vn{$_} } keys %vsum;
+    my %havg = map { $_ => $hsum{$_} / $vn{$_} } keys %vsum;      # Ventilmittel ohne "warm"-Zeiten
     my $cset = HeatManager_CurveSet($name);                # hmCurveRooms (v0.9.0)
     my ($all, $cnt) = (0, 0);
     foreach (keys %vavg) { next if ($cset && !$cset->{$_}); $all += $vavg{$_}; $cnt++; }
     my $avg = $cnt ? $all / $cnt : 0;
-    my ($maxRoom)  = sort { $vavg{$b} <=> $vavg{$a} } keys %vavg;
+    my ($maxRoom)  = sort { $havg{$b} <=> $havg{$a} } keys %havg;
     my ($coldRoom) = sort { $cmin{$b} <=> $cmin{$a} } keys %cmin;
     my $coldMin = $coldRoom ? $cmin{$coldRoom} : 0;
 
@@ -1170,7 +1183,7 @@ sub HeatManager_Evaluate {
         samplePct => $expected ? int(100 * @s / $expected) : 0,
         valveAvg  => $avg,
         maxRoom   => $maxRoom // "",
-        maxValve  => $maxRoom ? $vavg{$maxRoom} : 0,
+        maxValve  => $maxRoom ? $havg{$maxRoom} : 0,
         coldRoom  => $coldMin > 0 ? $coldRoom : "",
         coldMin   => $coldMin,
         flowAvg   => @flow ? $fsum / @flow : undef,
@@ -1919,6 +1932,11 @@ sub HeatManager_Get {
           K unter Soll gilt als zu kalt (nur Räume mit hmRoomSensors) (Default <code>0.5</code>).</li>
       <li><a id="HeatManager-attr-hmColdMinutes"></a><b>hmColdMinutes</b><br>
           so viele Minuten zu kalt &rarr; +1 (Default <code>60</code>).</li>
+      <li><a id="HeatManager-attr-hmWarmDelta"></a><b>hmWarmDelta</b><br>
+          zeigt der Raumsensor eines Raums (hmRoomSensors) mindestens Soll + so viele K, zählt sein offenes Ventil in dieser Zeit
+          nicht für <code>hmValveHigh</code> (Default <code>0</code>). Der Raum ist dann warm genug; das Ventil steht nur offen, weil der
+          Fühler am Heizkörper kühler misst, z. B. Stunden nach dem Ofen. <code>99</code> = aus (Verhalten bis v0.12.0).
+          <code>valve_max_room</code> zeigt das so bereinigte Mittel.</li>
       <li><a id="HeatManager-attr-hmColdValve"></a><b>hmColdValve</b><br>
           ein Raum zählt nur als zu kalt, solange sein Ventil mindestens so weit offen ist (Default <code>80</code> %).
           Ist das Ventil weiter zu, regelt das Thermostat selbst ab (z. B. weil sein Fühler am Heizkörper

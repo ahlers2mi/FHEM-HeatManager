@@ -42,6 +42,16 @@ rechnet und schreibt, was es tun würde (`sim_curve`, `sim_standby`,
 Standby-Logik (z. B. ein notify auf die Ventilstellungen) vorher deaktivieren,
 sonst schalten zwei Logiken gegeneinander.
 
+### Neu in v0.13.0
+
+- **Offenes Ventil zählt nicht, wenn der Raum schon warm ist** (`hmWarmDelta`, Default 0 K):
+  zeigt der Raumsensor eines Raums mindestens seinen Sollwert, gehen diese Zeiten mit 0 % in das
+  Ventilmittel für `hmValveHigh` ein. Anlass: das Wohnzimmer-Thermostat misst noch Stunden nach dem
+  Ofen 1–2,5 K weniger als das Raumthermometer, hielt das Ventil offen (63 % / 70 % im Mittel) und hob
+  die Feineinstellung zwei Tage in Folge bis an die Grenze – obwohl der Raum über Soll lag.
+  Gilt nur für Räume mit `hmRoomSensors`; `hmWarmDelta 99` stellt das alte Verhalten her.
+  `valve_max_room` zeigt das bereinigte Mittel.
+
 ### Neu in v0.12.0
 
 - **„Zu kalt“ zählt nur noch bei weit offenem Ventil** (`hmColdValve`, Default 80 %):
@@ -156,7 +166,7 @@ zeigt in der ersten Zeile, welche Regeln scharf sind.
 Siehe Commandref im Modul (`help HeatManager`). Die wichtigsten:
 `hmSimulate`, `hmLive`, `hmRules`, `hmThermostats`, `hmIgnore`, `hmRoomSensors`,
 `hmHeater`, `hmFineReading`, `hmModeReading`, `hmFineMin`/`hmFineMax`,
-`hmCheckTime`, `hmValveLow`/`hmValveHigh`, `hmColdDelta`/`hmColdMinutes`/`hmColdValve`,
+`hmCheckTime`, `hmValveLow`/`hmValveHigh`, `hmColdDelta`/`hmColdMinutes`/`hmColdValve`, `hmWarmDelta`,
 `hmRampIgnore`, `hmStandbyLow`/`hmStandbyHigh`/`hmStandbyMinTime`, `hmNotifyCmd`,
 `hmFlowSensor`, `hmFrostSensor`/`hmFrostOn`/`hmFrostOff`.
 
